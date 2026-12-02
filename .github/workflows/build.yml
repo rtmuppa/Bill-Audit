@@ -4,6 +4,9 @@ on:
   push:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -26,3 +29,16 @@ jobs:
         with:
           name: Bill-Audit-apk
           path: Bill-Audit.apk
+      - name: Publish APK to the "apk" branch and a GitHub release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir publish && cp Bill-Audit.apk publish/ && cd publish
+          git init -q -b apk
+          git add Bill-Audit.apk
+          git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com commit -q -m "APK built from ${GITHUB_SHA::7}"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" apk
+          cd ..
+          gh release create "build-${GITHUB_RUN_NUMBER}" Bill-Audit.apk -R "${GITHUB_REPOSITORY}" \
+            --title "Bill Audit build ${GITHUB_RUN_NUMBER}" --notes "Install Bill-Audit.apk on your Android phone (Android 8.0+)."
