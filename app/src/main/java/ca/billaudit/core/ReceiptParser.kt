@@ -1,10 +1,18 @@
 package ca.billaudit.core
 
 import java.time.LocalDate
-import java.time.temporal.ChronoUnit
 
-/** [code] is a barcode (UPC/EAN), produce PLU or store item number printed next to the item, if any. */
-data class ParsedItem(val name: String, val priceCents: Long, val quantity: Double? = null, val code: String? = null)
+/**
+ * [code] is a barcode (UPC/EAN), produce PLU or store item number printed next to the item, if any.
+ * [needsCheck] means the price couldn't be read reliably (missing or cut off) and the user should confirm it.
+ */
+data class ParsedItem(
+    val name: String,
+    val priceCents: Long,
+    val quantity: Double? = null,
+    val code: String? = null,
+    val needsCheck: Boolean = false,
+)
 
 data class ParsedReceipt(
     val store: String?,
@@ -15,23 +23,29 @@ data class ParsedReceipt(
     val totalCents: Long?,
 ) {
     val itemsSumCents: Long get() = items.sumOf { it.priceCents }
+    val itemsToCheck: Int get() = items.count { it.needsCheck }
+    /** What the items should add up to (subtotal, or total minus tax). */
+    val expectedItemsCents: Long? get() = subtotalCents ?: totalCents?.let { it - (taxCents ?: 0) }
 }
 
 /**
  * Turns the text rows of a scanned bill into store, date, line items, subtotal, tax and total.
- * Written for typical Canadian till receipts (GST/HST/PST/QST lines, tax flags after prices,
- * "1.00-" style discounts, weighed produce on two lines), but works on most printed receipts.
+ * Written for typical Canadian and US till receipts (GST/HST/PST/QST lines, tax flags after prices,
+ * "1.00-" style discounts, weighed produce on two lines) and tolerant of common OCR misreads.
  */
 object ReceiptParser {
 
-    // price at the end of a row, optionally followed by a tax flag such as H, G, GP, HC, * or "-" for discounts
-    private val PRICE_AT_END = Regex("""(-)?\s?\$?\s?(\d{1,5})[.,](\d{2})(?!\d)\s*(-)?\s*(?:[A-Za-z]{1,3}|\*{1,2})?\s*$""")
+    // price at the end of a row, optionally followed by a tax flag such as H, G, GP, HC, T, X, * (or OCR noise like %)
+    private val PRICE_AT_END = Regex("""(-)?\s?\$?\s?(\d{1,5})[.,](\d{2})(?!\d)\s*(-)?\s*(?:[A-Za-z%*#&]{1,3})?\s*$""")
+    // a price cut short by the OCR, e.g. "2.9" for "2.97": kept as a starting point the user confirms
+    private val PRICE_HINT = Regex("""(?<![\d.,])(\d{1,4})[.,](\d)\s*[A-Za-z%*]{0,3}\s*$""")
+    private val TRAILING_INT = Regex("""(?<![\d.,])(\d{3,6})\s*$""")
 
     private val SUBTOTAL = Regex("""\bSUB\s*-?\s*TOTAL\b""")
     private val TOTAL = Regex("""\b(TOTAL|AMOUNT DUE|BALANCE DUE|MONTANT|TOTAL DUE)\b""")
     private val TAX = Regex("""\b(TAX|TAXES|GST|HST|PST|QST|TPS|TVQ|TVH|RST)\b""")
     private val PAYMENT = Regex(
-        """\b(CHANGE|CASH|VISA|MASTERCARD|MASTER CARD|DEBIT|INTERAC|AMEX|AMERICAN EXPRESS|TENDER|TENDERED|""" +
+        """\b(CHANGE|CASH|VISA|MASTERCARD|MASTER CARD|DEBIT|INTERAC|AMEX|AMERICAN EXPRESS|TENDER|TENDERED|TEND|""" +
             """ROUNDING|APPROVED|AUTHORIZATION|AUTH CODE|CREDIT CARD|PAYMENT|POINTS|OPTIMUM|REWARDS|REFUND|""" +
             """ACCOUNT|ACCT|TERMINAL|INVOICE|CASHIER)\b""",
     )
@@ -49,8 +63,27 @@ object ReceiptParser {
     private val DATE_MON_D_Y = Regex("""\b(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[A-Z]*\.?\s+(\d{1,2}),?\s+(\d{4}|\d{2})\b""")
     private val DATE_D_MON_Y = Regex("""\b(\d{1,2})[\s-]+(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[A-Z]*\.?[\s-]+(\d{4}|\d{2})\b""")
 
+    private val NUMERIC_TOKEN = Regex("""(?<![A-Za-z0-9])[0-9oOlI]+(?![A-Za-z0-9])""")
+    private val SPACED_DECIMAL = Regex("""(\d)\s*([.,])\s+(\d{2})(?!\d)""")
+
+    /**
+     * Fixes the most common OCR misreads in numbers: letter o/O for zero and l/I for one inside numbers
+     * ("o07874237117" -> "007874237117", "120. o0" -> "120.00"). Words are left alone.
+     */
+    fun normalizeOcr(row: String): String {
+        var s = NUMERIC_TOKEN.replace(row) { m ->
+            val t = m.value
+            val digits = t.count { it.isDigit() }
+            if (digits >= 1 && digits >= t.length - digits) {
+                t.replace('o', '0').replace('O', '0').replace('l', '1').replace('I', '1')
+            } else t
+        }
+        s = SPACED_DECIMAL.replace(s) { m -> m.groupValues[1] + m.groupValues[2] + m.groupValues[3] }
+        return s
+    }
+
     fun parse(rawRows: List<String>, today: LocalDate = LocalDate.now()): ParsedReceipt {
-        val rows = rawRows.map { it.replace('\t', ' ').trim() }.filter { it.isNotEmpty() }
+        val rows = rawRows.map { normalizeOcr(it.replace('\t', ' ').trim()) }.filter { it.isNotEmpty() }
         val items = mutableListOf<ParsedItem>()
         var subtotal: Long? = null
         var taxSum = 0L
@@ -58,10 +91,34 @@ object ReceiptParser {
         var sawTax = false
         val totals = mutableListOf<Long>()
         var pendingName: String? = null
+        var pendingHint: Long? = null
         var pendingQty: Double? = null
         var pendingPrice: Long? = null
         var firstItemRow = -1
         var summaryStarted = false
+
+        fun emit(item: ParsedItem, index: Int) {
+            items += item
+            if (firstItemRow < 0) firstItemRow = index
+        }
+
+        /**
+         * The previous row looked like an item (it has a barcode) but its price was never read.
+         * Keep it, flagged, instead of silently dropping it.
+         */
+        fun flushPending(index: Int) {
+            val n = pendingName
+            if (n != null) {
+                val (clean, code) = splitCode(n)
+                val name = clean.replace(Regex("""\s+\d{1,3}$"""), "") // stray digits of an unreadable price
+                if (code != null && code.length >= 8 && name.count { it.isLetter() } >= 2) {
+                    emit(ParsedItem(name, pendingHint ?: 0, pendingQty, code, needsCheck = true), index)
+                    pendingQty = null
+                }
+            }
+            pendingName = null
+            pendingHint = null
+        }
 
         rows.forEachIndexed { index, original ->
             val row = original.uppercase()
@@ -69,17 +126,35 @@ object ReceiptParser {
             val isDateRow = findDateIn(row, today) != null
 
             if (priceMatch == null || isDateRow) {
+                if (!isDateRow && (SUBTOTAL.containsMatchIn(row) || TOTAL.containsMatchIn(row)) && !SAVED_SUMMARY.containsMatchIn(row)) {
+                    // "TOTAL 11372": the decimal point was lost; for totals the amount is still clear
+                    TRAILING_INT.find(row)?.let { m ->
+                        val cents = m.groupValues[1].toLong()
+                        when {
+                            SUBTOTAL.containsMatchIn(row) -> subtotal = cents
+                            !TAX.containsMatchIn(row) -> totals += cents
+                        }
+                    }
+                    flushPending(index)
+                    summaryStarted = true
+                    pendingPrice = null
+                    return@forEachIndexed
+                }
                 // A row with no price: the name of an item whose price ended up on a neighbouring row
-                // (weighed produce, or a tilted photo where the price slipped to the row above/below).
+                // (weighed produce, or a tilted photo where the price slipped to the row above/below),
+                // or an item whose price the OCR couldn't read.
                 if (!isDateRow && !summaryStarted && index > 0 && looksLikeItemName(row)) {
                     val price = pendingPrice
                     if (price != null) {
+                        flushPending(index)
                         val (clean, code) = splitCode(original)
-                        items += ParsedItem(clean, price, pendingQty, code)
-                        if (firstItemRow < 0) firstItemRow = index
-                        pendingPrice = null; pendingQty = null; pendingName = null
+                        emit(ParsedItem(clean, price, pendingQty, code), index)
+                        pendingPrice = null; pendingQty = null
                     } else {
-                        pendingName = original
+                        flushPending(index)
+                        val hint = PRICE_HINT.find(row)
+                        pendingName = if (hint != null) original.substring(0, hint.range.first) else original
+                        pendingHint = hint?.let { m -> m.groupValues[1].toLong() * 100 + m.groupValues[2].toLong() * 10 }
                     }
                 }
                 return@forEachIndexed
@@ -89,13 +164,13 @@ object ReceiptParser {
             val label = row.substring(0, priceMatch.range.first).trim()
 
             when {
-                SUBTOTAL.containsMatchIn(row) -> { subtotal = cents; summaryStarted = true; pendingPrice = null }
+                SUBTOTAL.containsMatchIn(row) -> { flushPending(index); subtotal = cents; summaryStarted = true; pendingPrice = null }
                 SAVED_SUMMARY.containsMatchIn(row) -> Unit
                 TAX.containsMatchIn(row) && !DISCOUNT.containsMatchIn(row) -> {
                     sawTax = true
                     if (TOTAL.containsMatchIn(row)) taxTotal = cents else taxSum += cents
                 }
-                TOTAL.containsMatchIn(row) -> { totals += cents; summaryStarted = true; pendingPrice = null }
+                TOTAL.containsMatchIn(row) -> { flushPending(index); totals += cents; summaryStarted = true; pendingPrice = null }
                 PAYMENT.containsMatchIn(row) -> Unit
                 summaryStarted -> Unit // anything after the totals block is payment / loyalty noise
                 cents < 0 || DISCOUNT.containsMatchIn(row) -> {
@@ -112,9 +187,8 @@ object ReceiptParser {
                     if (name != null) {
                         // e.g. "BANANAS" / "1.170 kg @ $1.74/kg   2.04"
                         val (clean, code) = splitCode(name)
-                        items += ParsedItem(clean, cents, qty, code)
-                        if (firstItemRow < 0) firstItemRow = index
-                        pendingName = null
+                        emit(ParsedItem(clean, cents, qty, code), index)
+                        pendingName = null; pendingHint = null
                     } else {
                         // e.g. "2 @ $1.99" printed above "COKE 591ML   3.98"; remember the quantity only
                         pendingQty = qty
@@ -125,16 +199,15 @@ object ReceiptParser {
                     val waitingName = pendingName
                     when {
                         name.count { it.isLetter() } >= 2 -> {
-                            items += ParsedItem(name, cents, pendingQty, code)
-                            if (firstItemRow < 0) firstItemRow = index
-                            pendingName = null; pendingQty = null; pendingPrice = null
+                            flushPending(index)
+                            emit(ParsedItem(name, cents, pendingQty, code), index)
+                            pendingQty = null; pendingPrice = null
                         }
                         waitingName != null -> {
                             // price on its own row, name on the row before
                             val (clean, c2) = splitCode(waitingName)
-                            items += ParsedItem(clean, cents, pendingQty, code ?: c2)
-                            if (firstItemRow < 0) firstItemRow = index
-                            pendingName = null; pendingQty = null; pendingPrice = null
+                            emit(ParsedItem(clean, cents, pendingQty, code ?: c2), index)
+                            pendingName = null; pendingHint = null; pendingQty = null; pendingPrice = null
                         }
                         // price on its own row, name probably on the next row
                         else -> pendingPrice = cents
@@ -142,21 +215,85 @@ object ReceiptParser {
                 }
             }
         }
+        flushPending(rows.size)
 
-        val store = findStore(rows, if (firstItemRow < 0) rows.size else firstItemRow)
+        val store = knownStore(rows) ?: findStore(rows, if (firstItemRow < 0) rows.size else firstItemRow)
         val date = rows.asSequence().mapNotNull { findDateIn(it.uppercase(), today) }.firstOrNull()
         val tax = taxTotal ?: if (sawTax) taxSum else null
         val total = totals.maxOrNull()
             ?: if (subtotal != null) subtotal!! + (tax ?: 0) else null
 
-        return ParsedReceipt(
+        val parsed = ParsedReceipt(
             store = store,
             date = date,
-            items = items.filter { it.priceCents != 0L },
+            items = items.filter { it.priceCents != 0L || it.needsCheck },
             subtotalCents = subtotal,
             taxCents = tax,
             totalCents = total,
         )
+        return fillMissingPrices(parsed)
+    }
+
+    /**
+     * Fills prices the OCR missed when the bill itself tells us what they are:
+     *  - the same barcode appears on another line with a readable price (stores list each unit separately);
+     *  - only one price is missing: it's whatever makes the items add up to the subtotal.
+     */
+    fun fillMissingPrices(r: ParsedReceipt): ParsedReceipt {
+        val known = r.items.filter { !it.needsCheck && it.code != null }.groupBy { it.code!! }
+            .mapValues { e -> e.value.first().priceCents }
+        var items = r.items.map { i ->
+            val p = i.code?.let { known[it] }
+            if (i.needsCheck && p != null) i.copy(priceCents = p, needsCheck = false) else i
+        }
+        val missing = items.filter { it.needsCheck }
+        val expected = r.expectedItemsCents
+        if (missing.size == 1 && expected != null) {
+            val rest = items.filter { !it.needsCheck }.sumOf { it.priceCents }
+            val diff = expected - rest
+            val hint = missing[0].priceCents
+            // accept if positive, plausible, and consistent with any partial reading ("2.9" -> 2.90..2.99)
+            if (diff in 1..100_000 && (hint == 0L || diff / 10 == hint / 10)) {
+                items = items.map { if (it === missing[0]) it.copy(priceCents = diff, needsCheck = false) else it }
+            }
+        }
+        return r.copy(items = items)
+    }
+
+    private val KNOWN_STORES = listOf(
+        "Walmart", "Costco", "Loblaws", "No Frills", "Real Canadian Superstore", "Metro", "Sobeys", "FreshCo",
+        "Food Basics", "Shoppers Drug Mart", "Rexall", "Dollarama", "Canadian Tire", "Home Depot", "Best Buy",
+        "Giant Tiger", "Farm Boy", "Longo's", "Fortinos", "Zehrs", "Safeway", "Save-On-Foods", "IGA", "Maxi",
+        "Provigo", "T&T Supermarket", "Whole Foods Market", "Winners", "HomeSense", "IKEA", "Staples", "Target",
+        "Kroger", "Tim Hortons", "McDonald's", "Starbucks", "Subway", "London Drugs", "Jean Coutu", "Pharmaprix",
+    )
+
+    /** Recognises well-known chains even when the logo is half-read ("lmart" -> Walmart). */
+    private fun knownStore(rows: List<String>): String? {
+        val head = rows.take(6).map { it.uppercase() }
+        if (head.any { it.contains("SAVE MONEY") || it.contains("LIVE BETTER") }) return "Walmart"
+        fun letters(s: String) = s.uppercase().filter { it.isLetter() || it == '&' }
+        for (row in head) {
+            val r = letters(row)
+            if (r.length < 3) continue
+            for (store in KNOWN_STORES) {
+                val k = letters(store)
+                if (r == k || (r.contains(k) && k.length >= 4)) return store
+                if (k.length >= 5 && k.contains(r) && r.length >= 4 && r.length * 10 >= k.length * 6) return store
+                if (k.length >= 6 && kotlin.math.abs(r.length - k.length) <= 2 && editDistance(r, k) <= 1) return store
+            }
+        }
+        return null
+    }
+
+    private fun editDistance(a: String, b: String): Int {
+        val d = Array(a.length + 1) { IntArray(b.length + 1) }
+        for (i in 0..a.length) d[i][0] = i
+        for (j in 0..b.length) d[0][j] = j
+        for (i in 1..a.length) for (j in 1..b.length) {
+            d[i][j] = minOf(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + if (a[i - 1] == b[j - 1]) 0 else 1)
+        }
+        return d[a.length][b.length]
     }
 
     private fun priceToCents(m: MatchResult): Long {
@@ -208,8 +345,8 @@ object ReceiptParser {
     fun cleanName(raw: String): String {
         var s = raw.trim()
         s = s.replace(Regex("""^\d{4,}\s+"""), "")        // leading SKU / UPC
-        s = s.replace(Regex("""\s+\d{5,}\s*$"""), "")     // trailing SKU / UPC
-        s = s.replace(Regex("""\s+[A-Z]\s*$"""), "") // stray tax flag
+        s = s.replace(Regex("""\s+[A-Za-z]\s*$"""), "")  // stray tax / food flag ("F", "E")
+        s = s.replace(Regex("""\s+\d{5,}\s*$"""), "")     // trailing SKU / UPC (or a piece of one)
         s = s.replace(Regex("""\s{2,}"""), " ")
         s = s.trim(' ', '-', '*', '.', ':', '#')
         return s
@@ -251,9 +388,8 @@ object ReceiptParser {
             val a = m.groupValues[1].toInt()
             val b = m.groupValues[2].toInt()
             val y = year(m.groupValues[3])
-            // Canadian tills print both DD/MM and MM/DD; pick the valid reading closest to today.
-            val options = listOfNotNull(safe(y, b, a), safe(y, a, b)).filter { ok(it) }
-            return options.minByOrNull { kotlin.math.abs(ChronoUnit.DAYS.between(it, today)) }
+            // Most North American tills print MM/DD; read DD/MM only when MM/DD is impossible (e.g. 25/11).
+            return listOfNotNull(safe(y, a, b), safe(y, b, a)).firstOrNull { ok(it) }
         }
         return null
     }

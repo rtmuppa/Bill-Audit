@@ -235,6 +235,89 @@ class CoreLogicTest {
         }
     }
 
+    /** Exactly what the phone's OCR returned for the user's Walmart photo (Dec 2 screenshot). */
+    private val walmartPhoneScan = """
+        lmart
+        Save money. Live better.
+        205-956-0416 MgrMICHA EL WATSONT
+        1600 MONTCLAIR RD
+        BIRMINGHAM AL 352 0
+        sT# 01711 OP 007178 TE# 05 TR# 03917
+        NPT NMGLD100 002610000661
+        3 AT 1 FOR   5.67   17.01 T
+        GV TEA BAGS   00787 4235143 F   1,43
+        SUGAR GRANU   o07874237117 E   3.20 X
+        GREAT VALUE   007874220146 F   0.98 X
+        GREAT VALUE   o07874220146 F   0.98 X
+        SOFT CHEWY   007279905518 F   2.18 X
+        SALAD BOWL   O68113116079 F   2.98 X
+        SALAD BOWL   068113116079 F   2.98 %
+        SHRMP FRIED   007007781131 F   2,52 T
+        SHARP CHED   O07874203978 F   5.34 T
+        2 MILK   O07874235187 F   2.50 T
+        GRT VALUE   007874207701 F   2.9
+        GRT VALUE   007874207701 F   2.9
+        GRT VALUE   007874208998 F
+        GRI VALUE   007874208998 F
+        KTX SUP TMP 003600042339
+        PRETZEL SSG   o07874235109 F   5.98
+        BEEF BROCCo   007007781120   52
+        SHRVP FRID   007007781131
+        CHK SWT SOUR 007007781127 F   2.52 T
+        ORG DANISH   o018o0000526
+        CINN ROLL   001800000512   2.18 T
+        HAIR COLOR   o07124908217   10.94 X
+        WAX   084328311102   1.50 T
+        WAX   087799100686   2.00 X
+        WAX   087799100686   2.00X
+        LAH SH CLR12 07124920727   3.97 X
+        AS GMMY 54CT 0016500058254   5.97 x
+        SUBTOTAL   103.38
+        TAX 1 10,o00 %   10.34
+        TOTAL   11372
+        CASH TEND   120. o0
+        CHANGE DUE   68
+        #ITEMS BOLD 30
+        TC# 9o67 9798 3585 9579 9498
+        02/03/20   18120: 34
+    """.trimIndent().lines()
+
+    @Test fun usersPhoneScanKeepsEveryItemAndFlagsUnreadPrices() {
+        val r = ReceiptParser.parse(walmartPhoneScan, LocalDate.of(2026, 12, 2))
+        assertEquals("Walmart", r.store)
+        assertEquals(LocalDate.of(2020, 2, 3), r.date)
+        assertEquals(10338L, r.subtotalCents)
+        assertEquals(1034L, r.taxCents)
+        assertEquals(11372L, r.totalCents)
+        assertEquals(r.items.joinToString { "${it.name}=${it.priceCents}${if (it.needsCheck) "?" else ""}" }, 28, r.items.size)
+        assertEquals("GV TEA BAGS", r.items[1].name)
+        assertEquals(143L, r.items[1].priceCents)
+        // SHRVP FRID had no price but shares its barcode with SHRMP FRIED (2.52)
+        val shrimp = r.items.first { it.name.startsWith("SHRVP") }
+        assertEquals(252L, shrimp.priceCents)
+        assertTrue(!shrimp.needsCheck)
+        // prices the phone couldn't read are flagged, never dropped
+        assertEquals(listOf("GRT VALUE", "GRT VALUE", "GRT VALUE", "GRI VALUE", "KTX SUP TMP", "BEEF BROCCo", "ORG DANISH"),
+            r.items.filter { it.needsCheck }.map { it.name })
+        assertEquals(listOf(290L, 290L, 0L, 0L), r.items.filter { it.needsCheck }.take(4).map { it.priceCents })
+        // every price that was read is right: confirmed items = subtotal minus the 7 unread ones (21.70)
+        assertEquals(10338L - 2170L, r.items.filter { !it.needsCheck }.sumOf { it.priceCents })
+    }
+
+    @Test fun singleMissingPriceIsFilledFromSubtotal() {
+        val rows = listOf("METRO", "MILK 4L   5.49", "BREAD 0060383000123", "EGGS   4.99", "SUBTOTAL   13.77")
+        val r = ReceiptParser.parse(rows, today)
+        assertEquals(listOf(549L, 329L, 499L), r.items.map { it.priceCents })
+        assertEquals(0, r.itemsToCheck)
+    }
+
+    @Test fun ocrNumberMisreadsAreFixed() {
+        assertEquals("120.00", ReceiptParser.normalizeOcr("120. o0"))
+        assertEquals("SUGAR GRANU 007874237117 E", ReceiptParser.normalizeOcr("SUGAR GRANU o07874237117 E"))
+        assertEquals("BEEF BROCCo", ReceiptParser.normalizeOcr("BEEF BROCCo"))
+        assertEquals("TAX 1 10,000 %", ReceiptParser.normalizeOcr("TAX 1 10,o00 %"))
+    }
+
     // ---------- product names ----------
 
     @Test fun expandsAbbreviations() {

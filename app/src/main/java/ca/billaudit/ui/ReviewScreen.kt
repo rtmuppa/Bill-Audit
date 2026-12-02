@@ -3,6 +3,7 @@ package ca.billaudit.ui
 import android.app.Application
 import android.net.Uri
 import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -107,6 +108,8 @@ data class DraftItem(
     val suggestedName: String,
     val suggestedCategoryId: Long,
     val lookingUp: Boolean = false,
+    /** The price couldn't be read clearly from the photo; the user should compare it with the bill. */
+    val needsCheck: Boolean = false,
 )
 
 data class ReviewState(
@@ -127,6 +130,7 @@ data class ReviewState(
     val saving: Boolean = false,
 ) {
     val itemsSumCents: Long get() = items.sumOf { Money.parse(it.price) ?: 0L }
+    val toCheck: List<DraftItem> get() = items.filter { it.needsCheck }
     val expectedItemsCents: Long?
         get() = Money.parse(subtotal) ?: Money.parse(total)?.let { it - (Money.parse(tax) ?: 0L) }
 }
@@ -177,18 +181,20 @@ class ReviewViewModel(
                 }
             }
             imagePath != null -> {
-                val rows = runCatching { ReceiptOcr.readRows(app, File(imagePath)) }.getOrNull()
-                if (rows == null) {
+                val reading = runCatching { ReceiptOcr.read(app, File(imagePath)) }.getOrNull()
+                if (reading == null) {
                     _state.update { it.copy(loading = false, items = listOf(blankItem(other)), message = "Couldn't read this photo. You can type the items in below, or retake the photo flat and in good light.") }
                     return
                 }
-                val parsed = ReceiptParser.parse(rows)
+                val rows = reading.rows
+                val parsed = reading.parsed
                 val items = parsed.items.map { p ->
                     val cat = categorizer.categorize(p.name, parsed.store)
                     DraftItem(
                         key = nextKey++, name = p.name, receiptText = p.name, code = p.code, nameSource = null,
-                        price = Money.plain(p.priceCents), quantity = p.quantity, categoryId = cat,
-                        suggestedName = p.name, suggestedCategoryId = cat, lookingUp = true,
+                        price = if (p.needsCheck && p.priceCents == 0L) "" else Money.plain(p.priceCents),
+                        quantity = p.quantity, categoryId = cat,
+                        suggestedName = p.name, suggestedCategoryId = cat, lookingUp = true, needsCheck = p.needsCheck,
                     )
                 }
                 _state.update {
@@ -265,6 +271,14 @@ class ReviewViewModel(
     fun save(onDone: () -> Unit) {
         val s = _state.value
         if (s.saving) return
+        val blank = s.items.filter { it.price.isBlank() && (it.name.isNotBlank() || it.receiptText.isNotBlank()) }
+        if (blank.isNotEmpty()) {
+            _state.update {
+                it.copy(message = "${blank.size} item${if (blank.size == 1) " has" else "s have"} no price yet " +
+                    "(highlighted in red). Enter the price from the photo, or remove the item.")
+            }
+            return
+        }
         _state.update { it.copy(saving = true) }
         viewModelScope.launch {
             val items = s.items.mapNotNull { d ->
@@ -363,6 +377,11 @@ fun ReviewScreen(repo: Repository, imagePath: String?, billId: Long, onDone: () 
                     CircularProgressIndicator()
                     Spacer(Modifier.height(12.dp))
                     Text("Reading your bill…")
+                    Text(
+                        "Long bills are read in sections for accuracy. This can take 10–20 seconds.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
             return@Scaffold
@@ -413,6 +432,7 @@ fun ReviewScreen(repo: Repository, imagePath: String?, billId: Long, onDone: () 
                 }
             }
             item { TotalsCheck(state) }
+            if (state.toCheck.isNotEmpty()) item { CheckBanner(state) }
 
             if (state.lookupsPending > 0) {
                 item {
@@ -487,13 +507,48 @@ fun ReviewScreen(repo: Repository, imagePath: String?, billId: Long, onDone: () 
 }
 
 @Composable
-private fun MoneyField(label: String, value: String, onChange: (String) -> Unit, modifier: Modifier = Modifier) {
+private fun MoneyField(
+    label: String,
+    value: String,
+    onChange: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    isError: Boolean = false,
+    supporting: String? = null,
+) {
     OutlinedTextField(
         value = value, onValueChange = onChange, label = { Text(label) }, singleLine = true,
         prefix = { Text("$") },
+        isError = isError,
+        supportingText = supporting?.let { t -> { Text(t) } },
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
         modifier = modifier,
     )
+}
+
+/** Explains the highlighted prices and how much they should add up to. */
+@Composable
+private fun CheckBanner(state: ReviewState) {
+    val n = state.toCheck.size
+    val expected = state.expectedItemsCents
+    val confirmed = state.items.filter { !it.needsCheck }.sumOf { Money.parse(it.price) ?: 0L }
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer)) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                "$n price${if (n == 1) "" else "s"} couldn't be read clearly",
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onTertiaryContainer,
+            )
+            Text(
+                "They're highlighted in red below. Compare them with the photo (tap it to enlarge) and type the right amount." +
+                    (expected?.let { e ->
+                        val left = e - confirmed
+                        if (left > 0) " Together they should come to ${Money.format(left)}." else ""
+                    } ?: ""),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onTertiaryContainer,
+            )
+        }
+    }
 }
 
 @Composable
@@ -524,7 +579,10 @@ private fun ItemCard(
     onRemove: () -> Unit,
 ) {
     val uriHandler = LocalUriHandler.current
-    OutlinedCard(Modifier.fillMaxWidth()) {
+    OutlinedCard(
+        Modifier.fillMaxWidth(),
+        border = if (item.needsCheck) BorderStroke(2.dp, MaterialTheme.colorScheme.error) else CardDefaults.outlinedCardBorder(),
+    ) {
         Column(Modifier.padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
@@ -561,7 +619,11 @@ private fun ItemCard(
             }
 
             Row(verticalAlignment = Alignment.CenterVertically) {
-                MoneyField("Price", item.price, { v -> onChange { it.copy(price = v) } }, Modifier.width(130.dp))
+                MoneyField(
+                    "Price", item.price, { v -> onChange { it.copy(price = v, needsCheck = false) } }, Modifier.width(130.dp),
+                    isError = item.needsCheck,
+                    supporting = if (item.needsCheck) (if (item.price.isBlank()) "Not readable" else "Check this") else null,
+                )
                 Spacer(Modifier.width(10.dp))
                 CategoryPicker(categories, item.categoryId) { id -> onChange { it.copy(categoryId = id) } }
             }
