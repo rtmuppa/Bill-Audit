@@ -57,7 +57,12 @@ class Repository(private val db: AppDatabase) {
         id
     }
 
-    suspend fun deleteReceipt(id: Long) = dao.deleteReceipt(id)
+    /** Deletes a bill, its items and its photo. */
+    suspend fun deleteReceipt(id: Long) {
+        val path = dao.receipt(id)?.receipt?.imagePath
+        dao.deleteReceipt(id)
+        path?.let { runCatching { java.io.File(it).delete() } }
+    }
 
     /** The user moved an item to another category: remember it for next time. */
     suspend fun learnCategory(itemName: String, receiptText: String, categoryId: Long) {

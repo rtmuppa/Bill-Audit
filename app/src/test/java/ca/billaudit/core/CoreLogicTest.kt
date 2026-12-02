@@ -111,6 +111,130 @@ class CoreLogicTest {
         assertEquals(listOf("MILK 2% 4L   5.49 H", "BREAD   3.29"), OcrRows.group(lines))
     }
 
+    /** Simulates ML Kit output for a photo tilted by [slope]: names on the left, prices in a right column. */
+    private fun tiltedReceipt(slope: Float, items: List<Pair<String, String>>): List<OcrLine> {
+        val lines = mutableListOf<OcrLine>()
+        val textH = 22f
+        fun line(text: String, x0: Int, x1: Int, rowY: Float): OcrLine {
+            val yLeft = rowY + slope * x0
+            val yRight = rowY + slope * x1
+            val top = minOf(yLeft, yRight).toInt()
+            val bottom = (maxOf(yLeft, yRight) + textH).toInt()
+            return OcrLine(text, x0, top, x1, bottom, slope, textH)
+        }
+        lines += line("FRESHCO", 200, 420, 40f)
+        items.forEachIndexed { i, (name, price) ->
+            val y = 120f + i * 34f
+            lines += line(name, 20, 20 + name.length * 16, y)
+            lines += line(price, 620, 700, y)
+        }
+        val y = 120f + items.size * 34f
+        lines += line("SUBTOTAL", 20, 160, y)
+        lines += line(String.format(java.util.Locale.US, "%.2f", items.sumOf { it.second.toDouble() }), 620, 700, y)
+        return lines.shuffled(java.util.Random(7))
+    }
+
+    private val twelveItems = listOf(
+        "MILK 2% 4L" to "5.49", "BREAD WW" to "3.29", "EGGS LG 12" to "4.99", "BANANAS" to "1.52",
+        "CHKN BRST" to "12.99", "CHEDDAR" to "7.49", "APPLES GALA" to "4.49", "PASTA" to "1.99",
+        "TOMATO SCE" to "2.49", "YOGURT" to "3.99", "OJ 1.75L" to "4.29", "COFFEE" to "9.99",
+    )
+
+    @Test fun tiltedPhotoKeepsEveryItem() {
+        for (slope in listOf(-0.10f, -0.06f, -0.03f, 0f, 0.03f, 0.06f, 0.10f)) {
+            val rows = OcrRows.group(tiltedReceipt(slope, twelveItems))
+            val r = ReceiptParser.parse(rows, today)
+            assertEquals("slope $slope rows=$rows", 12, r.items.size)
+            assertEquals("slope $slope", twelveItems.map { it.first }, r.items.map { it.name })
+            assertEquals("slope $slope", r.subtotalCents, r.itemsSumCents)
+        }
+    }
+
+    @Test fun pricesOnTheirOwnRowsArePaired() {
+        val rows = listOf(
+            "NO FRILLS", "21-PRODUCE", "BANANAS", "1.52", "4.99", "STRAWBERRIES 1LB",
+            "PC BREAD   3.29", "SUBTOTAL   9.80", "TOTAL   9.80",
+        )
+        val r = ReceiptParser.parse(rows, today)
+        assertEquals(listOf("BANANAS" to 152L, "STRAWBERRIES 1LB" to 499L, "PC BREAD" to 329L), r.items.map { it.name to it.priceCents })
+    }
+
+    @Test fun itemsWithFormerStopWordsAreKept() {
+        val rows = listOf("METRO", "MC CAIN FRIES   4.99", "PHONE CASE   12.99", "CARD GAME   9.99", "SUBTOTAL   27.97")
+        assertEquals(3, ReceiptParser.parse(rows, today).items.size)
+    }
+
+    /** The user's Walmart test receipt (28 items, subtotal 103.38). */
+    private val walmartRows = listOf(
+        "Walmart", "Save money. Live better.", "205-956-0416 Mgr:MICHAEL WATSON", "1600 MONTCLAIR RD",
+        "BIRMINGHAM AL 35210", "ST# 01711 OP# 007178 TE# 05 TR# 03917",
+        "NPT NMGLD100 002610000661",
+        "3 AT 1 FOR 5.67   17.01 T",
+        "GV TEA BAGS 007874235143 F   1.43 T", "SUGAR GRANU 007874237117 F   3.20 X",
+        "GREAT VALUE 007874220146 F   0.98 X", "GREAT VALUE 007874220146 F   0.98 X",
+        "SOFT CHEWY 007279905518 F   2.18 X", "SALAD BOWL 068113116079 F   2.98 X",
+        "SALAD BOWL 068113116079 F   2.98 T", "SHRMP FRIED 007007781131 F   2.52 T",
+        "SHARP CHED 007874203978 F   5.34 T", "2 MILK 007874235187 F   2.50 T",
+        "GRT VALUE 007874207701 F   2.97 T", "GRT VALUE 007874207701 F   2.97 T",
+        "GRT VALUE 007874208998 F   2.97 T", "GRT VALUE 007874208998 F   2.97 T",
+        "KTX SUP TMP 003600042339   5.12 X", "PRETZEL SSG 007874235109 F   5.98 T",
+        "BEEF BROCCO 007007781120 F   2.52 T", "SHRMP FRIED 007007781131 F   2.52 T",
+        "CHK SWT SOUR 007007781127 F   2.52 T", "ORG DANISH 001800000526 F   2.18 T",
+        "CINN ROLL 001800000512 F   2.18 T", "HAIR COLOR 007124908217   10.94 X",
+        "WAX 084328311102   1.50 T", "WAX 087799100686   2.00 X", "WAX 087799100686   2.00 X",
+        "LAH SH CLR12 007124920727   3.97 X", "AS GMMY 54CT 001650058254   5.97 X",
+        "SUBTOTAL   103.38", "TAX 1 10.000 %   10.34", "TOTAL   113.72", "CASH TEND   120.00",
+        "CHANGE DUE   6.28", "# ITEMS SOLD 30", "TC# 9067 9798 3585 9579 0498 0", "02/03/20 18:20:34",
+    )
+
+    @Test fun parsesUsersWalmartReceipt() {
+        val r = ReceiptParser.parse(walmartRows, LocalDate.of(2020, 2, 10))
+        assertEquals("Walmart", r.store)
+        assertEquals(LocalDate.of(2020, 2, 3), r.date)
+        assertEquals(r.items.map { it.name }.toString(), 28, r.items.size)
+        assertEquals("NPT NMGLD100", r.items[0].name)
+        assertEquals(1701L, r.items[0].priceCents)
+        assertEquals("GV TEA BAGS", r.items[1].name)
+        assertEquals("007874235143", r.items[1].code)
+        assertEquals("AS GMMY 54CT", r.items.last().name)
+        assertEquals(10338L, r.itemsSumCents)
+        assertEquals(10338L, r.subtotalCents)
+        assertEquals(1034L, r.taxCents)
+        assertEquals(11372L, r.totalCents)
+    }
+
+    @Test fun usersWalmartReceiptSurvivesTiltedPhoto() {
+        // Rebuild it as OCR pieces in three columns (name | code F | price flag), then tilt it.
+        val split = Regex("""^(.*?)\s+(\d{12}(?: F)?)?\s*(\d+\.\d{2} [A-Z])$""")
+        for (slope in listOf(-0.08f, -0.04f, 0f, 0.04f, 0.08f)) {
+            val textH = 20f
+            val lines = mutableListOf<OcrLine>()
+            fun add(text: String, x0: Int, rowY: Float) {
+                val x1 = x0 + text.length * 14
+                val a = rowY + slope * x0
+                val b = rowY + slope * x1
+                lines += OcrLine(text, x0, minOf(a, b).toInt(), x1, (maxOf(a, b) + textH).toInt(), slope, textH)
+            }
+            walmartRows.forEachIndexed { i, row ->
+                val y = 60f + i * 30f
+                val m = split.find(row.replace("   ", " "))
+                if (m != null && i in 8..35) {
+                    add(m.groupValues[1], 30, y)
+                    if (m.groupValues[2].isNotEmpty()) add(m.groupValues[2], 230, y)
+                    add(m.groupValues[3], 470, y)
+                } else {
+                    val parts = row.split("   ")
+                    add(parts[0], 30, y)
+                    if (parts.size > 1) add(parts[1], 470, y)
+                }
+            }
+            val rows = OcrRows.group(lines.shuffled(java.util.Random(3)))
+            val r = ReceiptParser.parse(rows, LocalDate.of(2020, 2, 10))
+            assertEquals("slope $slope: ${r.items.map { it.name }}", 28, r.items.size)
+            assertEquals("slope $slope", 10338L, r.itemsSumCents)
+        }
+    }
+
     // ---------- product names ----------
 
     @Test fun expandsAbbreviations() {

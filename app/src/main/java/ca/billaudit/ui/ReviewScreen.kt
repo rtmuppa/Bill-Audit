@@ -202,7 +202,12 @@ class ReviewViewModel(
                         items = items.ifEmpty { listOf(blankItem(other)) },
                         rawText = rows.joinToString("\n"),
                         lookupsPending = items.size,
-                        message = if (items.isEmpty()) "No items were recognised on this bill. Check the photo, or type the items in." else null,
+                        message = when {
+                            items.isEmpty() -> "No items were recognised on this bill. Check the photo, or type the items in."
+                            parsed.date != null && parsed.date.isBefore(LocalDate.now().minusMonths(2)) ->
+                                "This bill is dated ${parsed.date.format(dateFormat)}, so it will be filed under that month. Change the date below if that's wrong."
+                            else -> null
+                        },
                     )
                 }
                 lookUpFullNames(items, parsed.store)
@@ -304,11 +309,11 @@ class ReviewViewModel(
         }
     }
 
+    /** Deletes a saved bill, or throws away a scan that hasn't been saved yet. */
     fun delete(onDone: () -> Unit) {
-        if (billId <= 0) { onDone(); return }
         viewModelScope.launch {
-            repo.deleteReceipt(billId)
-            _state.value.imagePath?.let { runCatching { File(it).delete() } }
+            if (billId > 0) repo.deleteReceipt(billId)
+            else _state.value.imagePath?.let { runCatching { File(it).delete() } }
             onDone()
         }
     }
@@ -334,7 +339,9 @@ fun ReviewScreen(repo: Repository, imagePath: String?, billId: Long, onDone: () 
                 title = { Text(if (state.isNew) "Review bill" else "Edit bill") },
                 navigationIcon = { IconButton(onClick = onDone) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
                 actions = {
-                    if (!state.isNew) IconButton(onClick = { confirmDelete = true }) { Icon(Icons.Outlined.Delete, "Delete bill") }
+                    IconButton(onClick = { confirmDelete = true }) {
+                        Icon(Icons.Outlined.Delete, if (state.isNew) "Discard this scan" else "Delete bill")
+                    }
                 },
             )
         },
@@ -469,9 +476,11 @@ fun ReviewScreen(repo: Repository, imagePath: String?, billId: Long, onDone: () 
     if (confirmDelete) {
         AlertDialog(
             onDismissRequest = { confirmDelete = false },
-            title = { Text("Delete this bill?") },
-            text = { Text("The bill, its items and its photo will be removed.") },
-            confirmButton = { TextButton(onClick = { confirmDelete = false; vm.delete(onDone) }) { Text("Delete") } },
+            title = { Text(if (state.isNew) "Discard this scan?" else "Delete this bill?") },
+            text = { Text(if (state.isNew) "Nothing will be saved." else "The bill, its items and its photo will be removed.") },
+            confirmButton = {
+                TextButton(onClick = { confirmDelete = false; vm.delete(onDone) }) { Text(if (state.isNew) "Discard" else "Delete") }
+            },
             dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
         )
     }

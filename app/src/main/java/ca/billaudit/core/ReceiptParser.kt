@@ -31,13 +31,14 @@ object ReceiptParser {
     private val TOTAL = Regex("""\b(TOTAL|AMOUNT DUE|BALANCE DUE|MONTANT|TOTAL DUE)\b""")
     private val TAX = Regex("""\b(TAX|TAXES|GST|HST|PST|QST|TPS|TVQ|TVH|RST)\b""")
     private val PAYMENT = Regex(
-        """\b(CHANGE|CASH|VISA|MASTERCARD|MASTER CARD|MC|DEBIT|INTERAC|AMEX|AMERICAN EXPRESS|TENDER|TENDERED|""" +
-            """ROUNDING|APPROVED|AUTH|AUTHORIZATION|CARD|PAYMENT|PAID|POINTS|OPTIMUM|REWARDS|BALANCE|REFUND|GIFT CARD|""" +
-            """ACCOUNT|ACCT|REF|TRANS|TERMINAL|INVOICE|RECEIPT|CASHIER|STORE #|TEL|PHONE|FAX|WWW|HTTP)\b""",
+        """\b(CHANGE|CASH|VISA|MASTERCARD|MASTER CARD|DEBIT|INTERAC|AMEX|AMERICAN EXPRESS|TENDER|TENDERED|""" +
+            """ROUNDING|APPROVED|AUTHORIZATION|AUTH CODE|CREDIT CARD|PAYMENT|POINTS|OPTIMUM|REWARDS|REFUND|""" +
+            """ACCOUNT|ACCT|TERMINAL|INVOICE|CASHIER)\b""",
     )
     private val SAVED_SUMMARY = Regex("""\b(YOU SAVED|TOTAL SAVINGS|SAVINGS TODAY|TOTAL DISCOUNT)\b""")
     private val DISCOUNT = Regex("""\b(DISCOUNT|COUPON|SAVINGS|INSTANT SAVINGS|MULTI-?BUY|PROMO|PRICE REDUCTION|MARKDOWN|REBATE|DEAL|SALE)\b""")
-    private val QTY_PREFIX = Regex("""^\s*(\d+(?:[.,]\d+)?)\s*(?:@|X|KG|LB|EA)""", RegexOption.IGNORE_CASE)
+    // "2 @ 1.99", "1.170 kg @ $1.74/kg", "3 AT 1 FOR 5.67" (Walmart multi-buy)
+    private val QTY_PREFIX = Regex("""^\s*(\d+(?:[.,]\d+)?)\s*(?:@|X|KG|LB|EA|AT\b)""", RegexOption.IGNORE_CASE)
     private val ADDRESS = Regex("""^\d+\s+\w+.*\b(ST|STREET|AVE|AVENUE|RD|ROAD|BLVD|DR|DRIVE|WAY|HWY|CRES|PL|LANE|LN|UNIT|SUITE)\b""")
     private val POSTAL = Regex("""\b[A-Z]\d[A-Z]\s?\d[A-Z]\d\b""")
     private val PHONE = Regex("""\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}""")
@@ -58,6 +59,7 @@ object ReceiptParser {
         val totals = mutableListOf<Long>()
         var pendingName: String? = null
         var pendingQty: Double? = null
+        var pendingPrice: Long? = null
         var firstItemRow = -1
         var summaryStarted = false
 
@@ -67,9 +69,18 @@ object ReceiptParser {
             val isDateRow = findDateIn(row, today) != null
 
             if (priceMatch == null || isDateRow) {
-                // A row with no price: could be the name of a weighed item whose price is on the next row.
-                if (!isDateRow && firstItemRow >= 0 && !summaryStarted && looksLikeItemName(row)) {
-                    pendingName = original
+                // A row with no price: the name of an item whose price ended up on a neighbouring row
+                // (weighed produce, or a tilted photo where the price slipped to the row above/below).
+                if (!isDateRow && !summaryStarted && index > 0 && looksLikeItemName(row)) {
+                    val price = pendingPrice
+                    if (price != null) {
+                        val (clean, code) = splitCode(original)
+                        items += ParsedItem(clean, price, pendingQty, code)
+                        if (firstItemRow < 0) firstItemRow = index
+                        pendingPrice = null; pendingQty = null; pendingName = null
+                    } else {
+                        pendingName = original
+                    }
                 }
                 return@forEachIndexed
             }
@@ -78,13 +89,13 @@ object ReceiptParser {
             val label = row.substring(0, priceMatch.range.first).trim()
 
             when {
-                SUBTOTAL.containsMatchIn(row) -> { subtotal = cents; summaryStarted = true }
+                SUBTOTAL.containsMatchIn(row) -> { subtotal = cents; summaryStarted = true; pendingPrice = null }
                 SAVED_SUMMARY.containsMatchIn(row) -> Unit
                 TAX.containsMatchIn(row) && !DISCOUNT.containsMatchIn(row) -> {
-                    sawTax = true; summaryStarted = true
+                    sawTax = true
                     if (TOTAL.containsMatchIn(row)) taxTotal = cents else taxSum += cents
                 }
-                TOTAL.containsMatchIn(row) -> { totals += cents; summaryStarted = true }
+                TOTAL.containsMatchIn(row) -> { totals += cents; summaryStarted = true; pendingPrice = null }
                 PAYMENT.containsMatchIn(row) -> Unit
                 summaryStarted -> Unit // anything after the totals block is payment / loyalty noise
                 cents < 0 || DISCOUNT.containsMatchIn(row) -> {
@@ -111,12 +122,23 @@ object ReceiptParser {
                 }
                 else -> {
                     val (name, code) = splitCode(original.substring(0, priceMatch.range.first))
-                    if (name.count { it.isLetter() } >= 2) {
-                        items += ParsedItem(name, cents, pendingQty, code)
-                        if (firstItemRow < 0) firstItemRow = index
+                    val waitingName = pendingName
+                    when {
+                        name.count { it.isLetter() } >= 2 -> {
+                            items += ParsedItem(name, cents, pendingQty, code)
+                            if (firstItemRow < 0) firstItemRow = index
+                            pendingName = null; pendingQty = null; pendingPrice = null
+                        }
+                        waitingName != null -> {
+                            // price on its own row, name on the row before
+                            val (clean, c2) = splitCode(waitingName)
+                            items += ParsedItem(clean, cents, pendingQty, code ?: c2)
+                            if (firstItemRow < 0) firstItemRow = index
+                            pendingName = null; pendingQty = null; pendingPrice = null
+                        }
+                        // price on its own row, name probably on the next row
+                        else -> pendingPrice = cents
                     }
-                    pendingName = null
-                    pendingQty = null
                 }
             }
         }
@@ -158,7 +180,8 @@ object ReceiptParser {
     private fun looksLikeItemName(row: String): Boolean {
         if (row.count { it.isLetter() } < 3) return false
         if (TOTAL.containsMatchIn(row) || TAX.containsMatchIn(row) || PAYMENT.containsMatchIn(row)) return false
-        if (PHONE.containsMatchIn(row) || POSTAL.containsMatchIn(row)) return false
+        if (PHONE.containsMatchIn(row) || POSTAL.containsMatchIn(row) || ADDRESS.containsMatchIn(row)) return false
+        if (Regex("""^\d{1,3}\s*-\s*[A-Z &]+$""").matches(row.trim())) return false // department header, e.g. "22-DAIRY"
         return true
     }
 
@@ -206,10 +229,10 @@ object ReceiptParser {
         return null
     }
 
-    /** Finds a plausible purchase date (not in the future, within the last ~3 years). */
+    /** Finds a plausible purchase date (not in the future, within the last 10 years). */
     fun findDateIn(row: String, today: LocalDate): LocalDate? {
         fun year(y: String) = if (y.length == 2) 2000 + y.toInt() else y.toInt()
-        fun ok(d: LocalDate?) = d != null && !d.isAfter(today.plusDays(1)) && d.isAfter(today.minusYears(3))
+        fun ok(d: LocalDate?) = d != null && !d.isAfter(today.plusDays(1)) && d.isAfter(today.minusYears(10))
         fun safe(y: Int, m: Int, d: Int): LocalDate? = runCatching { LocalDate.of(y, m, d) }.getOrNull()
 
         DATE_YMD.find(row)?.let { m ->

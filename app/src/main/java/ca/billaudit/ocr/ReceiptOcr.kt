@@ -21,7 +21,18 @@ object ReceiptOcr {
         try {
             val result = recognizer.process(input).await()
             val lines = result.textBlocks.flatMap { it.lines }.mapNotNull { line ->
-                line.boundingBox?.let { b -> OcrLine(line.text, b.left, b.top, b.right, b.bottom) }
+                val b = line.boundingBox ?: return@mapNotNull null
+                // Corner points run clockwise from top-left: they give the real tilt and letter height.
+                val p = line.cornerPoints
+                var slope: Float? = null
+                var textHeight: Float? = null
+                if (p != null && p.size == 4) {
+                    val dx = (p[1].x - p[0].x).toFloat()
+                    if (dx > 0f) slope = (p[1].y - p[0].y) / dx
+                    textHeight = kotlin.math.hypot((p[3].x - p[0].x).toFloat(), (p[3].y - p[0].y).toFloat())
+                        .takeIf { it > 0f }
+                }
+                OcrLine(line.text, b.left, b.top, b.right, b.bottom, slope, textHeight)
             }
             return OcrRows.group(lines)
         } finally {
